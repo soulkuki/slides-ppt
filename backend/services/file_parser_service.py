@@ -8,12 +8,12 @@ import logging
 import zipfile
 import io
 import base64
+import csv
 import requests
 import tempfile
 from typing import Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image
-from markitdown import MarkItDown
 from services.ai_providers.lazyllm_env import ensure_lazyllm_namespace_key, get_lazyllm_api_key
 from services.ai_providers.text import strip_think_tags
 
@@ -286,20 +286,125 @@ class FileParserService:
             Tuple of (batch_id, markdown_content, extract_id, error_message, failed_image_count)
         """
         try:
-            # Use markitdown to convert spreadsheet to markdown
-            md = MarkItDown()
-            result = md.convert(file_path)
-            markdown_content = result.text_content
-            
-            logger.info(f"Spreadsheet file converted successfully: {len(markdown_content)} characters")
-            
-            # Spreadsheet files typically don't have images, so no need for caption enhancement
+            file_ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+
+            # Prefer markitdown when available.
+            try:
+                from markitdown import MarkItDown
+
+                md = MarkItDown()
+                result = md.convert(file_path)
+                markdown_content = result.text_content
+
+                logger.info(f"Spreadsheet file converted successfully with markitdown: {len(markdown_content)} characters")
+                return None, markdown_content, None, None, 0
+            except Exception as e:
+                logger.warning(f"markitdown unavailable or failed, fallback parser will be used: {str(e)}")
+
+            # Fallback parser for environments where markitdown dependency is unavailable.
+            if file_ext == 'csv':
+                markdown_content = self._parse_csv_to_markdown(file_path)
+            elif file_ext == 'xlsx':
+                markdown_content = self._parse_xlsx_to_markdown(file_path)
+            elif file_ext == 'xls':
+                markdown_content = self._parse_xls_to_markdown(file_path)
+            else:
+                return None, None, None, f"Unsupported spreadsheet file extension: {file_ext}", 0
+
+            logger.info(f"Spreadsheet file converted successfully with fallback parser: {len(markdown_content)} characters")
             return None, markdown_content, None, None, 0
-            
+
         except Exception as e:
             error_msg = f"Failed to parse spreadsheet file: {str(e)}"
             logger.error(error_msg, exc_info=True)
             return None, None, None, error_msg, 0
+
+    def _build_markdown_table(self, rows: list[list[str]], title: Optional[str] = None) -> str:
+        """Convert tabular rows to a markdown table string."""
+        if not rows:
+            return ""
+
+        normalized = [[("" if cell is None else str(cell)).replace("\n", " ").strip() for cell in row] for row in rows]
+        max_cols = max(len(row) for row in normalized)
+        if max_cols == 0:
+            return ""
+
+        normalized = [row + [""] * (max_cols - len(row)) for row in normalized]
+        header = normalized[0]
+        body = normalized[1:] if len(normalized) > 1 else []
+
+        lines = []
+        if title:
+            lines.append(f"## {title}")
+            lines.append("")
+
+        lines.append("| " + " | ".join(header) + " |")
+        lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+        for row in body:
+            lines.append("| " + " | ".join(row) + " |")
+
+        return "\n".join(lines)
+
+    def _parse_csv_to_markdown(self, file_path: str) -> str:
+        """Parse CSV file and convert to markdown table."""
+        rows = []
+        last_error = None
+
+        for encoding in ("utf-8-sig", "gbk"):
+            try:
+                with open(file_path, "r", encoding=encoding, newline="") as f:
+                    rows = list(csv.reader(f))
+                break
+            except UnicodeDecodeError as e:
+                last_error = e
+                continue
+
+        if not rows and last_error:
+            raise ValueError(f"Failed to decode CSV file: {last_error}")
+
+        markdown = self._build_markdown_table(rows, title="CSV")
+        return markdown or "No data found in CSV file."
+
+    def _parse_xlsx_to_markdown(self, file_path: str) -> str:
+        """Parse XLSX file and convert each worksheet to markdown."""
+        from openpyxl import load_workbook
+
+        wb = load_workbook(filename=file_path, data_only=True, read_only=True)
+        sections = []
+
+        for sheet in wb.worksheets:
+            rows = []
+            for row in sheet.iter_rows(values_only=True):
+                rows.append([("" if cell is None else str(cell)) for cell in row])
+            section = self._build_markdown_table(rows, title=sheet.title)
+            if section:
+                sections.append(section)
+
+        return "\n\n".join(sections) if sections else "No data found in XLSX file."
+
+    def _parse_xls_to_markdown(self, file_path: str) -> str:
+        """Parse XLS file and convert each worksheet to markdown."""
+        import xlrd
+
+        workbook = xlrd.open_workbook(file_path)
+        sections = []
+
+        for sheet in workbook.sheets():
+            rows = []
+            for rx in range(sheet.nrows):
+                row = []
+                for cx in range(sheet.ncols):
+                    value = sheet.cell_value(rx, cx)
+                    if isinstance(value, float) and value.is_integer():
+                        value = int(value)
+                    row.append("" if value is None else str(value))
+                rows.append(row)
+
+            section = self._build_markdown_table(rows, title=sheet.name)
+            if section:
+                sections.append(section)
+
+        return "\n\n".join(sections) if sections else "No data found in XLS file."
     
     def _get_upload_url(self, filename: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Get upload URL from MinerU"""
