@@ -59,6 +59,15 @@ const previewI18n = {
       confirmRegenerateAll: "将重新生成所有页面（历史记录将会保存），确定继续吗？",
       confirmRegenerateTitle: "确认重新生成",
       generationFailed: "生成失败",
+      generationInfo: "查看生成信息",
+      hideGenerationInfo: "隐藏生成信息",
+      generationInfoTitle: "本页生成信息",
+      textModel: "TEXT_MODEL",
+      imageModel: "IMAGE_MODEL",
+      notUsedInThisRun: "本次批量图片生成未使用文本模型",
+      imagePrompt: "图片生成提示词",
+      modelResponse: "模型返回内容",
+      noGenerationInfo: "当前页还没有可展示的生成信息",
       disabledExportTip: "还有 {{count}} 页未生成图片，请先生成所有页面图片",
       disabledEditTip: "请先生成该页图片",
       messages: {
@@ -127,6 +136,15 @@ const previewI18n = {
       confirmRegenerateAll: "Will regenerate all pages (history will be saved). Continue?",
       confirmRegenerateTitle: "Confirm Regenerate",
       generationFailed: "Generation failed",
+      generationInfo: "View Generation Info",
+      hideGenerationInfo: "Hide Generation Info",
+      generationInfoTitle: "Generation Info",
+      textModel: "TEXT_MODEL",
+      imageModel: "IMAGE_MODEL",
+      notUsedInThisRun: "This batch image generation run did not use the text model",
+      imagePrompt: "Image Prompt",
+      modelResponse: "Model Response",
+      noGenerationInfo: "No generation info is available for this page yet",
       disabledExportTip: "{{count}} page(s) have no images yet. Please generate all page images first",
       disabledEditTip: "Please generate this page's image first",
       messages: {
@@ -175,7 +193,7 @@ import { useProjectStore } from '@/store/useProjectStore';
 import { useExportTasksStore, type ExportTaskType } from '@/store/useExportTasksStore';
 import { getImageUrl } from '@/api/client';
 import { getPageImageVersions, setCurrentImageVersion, updateProject, uploadTemplate, exportPPTX as apiExportPPTX, exportPDF as apiExportPDF, exportImages as apiExportImages, exportEditablePPTX as apiExportEditablePPTX, getSettings } from '@/api/endpoints';
-import type { ImageVersion, DescriptionContent, ExportExtractorMethod, ExportInpaintMethod, Page } from '@/types';
+import type { ImageVersion, DescriptionContent, ExportExtractorMethod, ExportInpaintMethod, Page, GenerationDebugInfo } from '@/types';
 import { normalizeErrorMessage } from '@/utils';
 
 export const SlidePreview: React.FC = () => {
@@ -280,6 +298,7 @@ export const SlidePreview: React.FC = () => {
   const [show1KWarningDialog, setShow1KWarningDialog] = useState(false);
   const [skip1KWarningChecked, setSkip1KWarningChecked] = useState(false);
   const [pending1KAction, setPending1KAction] = useState<(() => Promise<void>) | null>(null);
+  const [isGenerationInfoOpen, setIsGenerationInfoOpen] = useState(false);
   // 每页编辑参数缓存（前端会话内缓存，便于重复执行）
   const [editContextByPage, setEditContextByPage] = useState<Record<string, {
     prompt: string;
@@ -1239,6 +1258,7 @@ export const SlidePreview: React.FC = () => {
   }
 
   const selectedPage = currentProject.pages[selectedIndex];
+  const generationDebugInfo: GenerationDebugInfo | null = selectedPage?.generation_debug_info || null;
   const imageUrl = selectedPage?.generated_image_path
     ? getImageUrl(selectedPage.generated_image_path, selectedPage.updated_at)
     : '';
@@ -1247,6 +1267,28 @@ export const SlidePreview: React.FC = () => {
     (p) => p.generated_image_path
   );
   const missingImageCount = currentProject.pages.filter(p => !p.generated_image_path).length;
+  const hasGenerationInfo = !!generationDebugInfo && !!(
+    generationDebugInfo.image_model_used ||
+    generationDebugInfo.image_prompt ||
+    generationDebugInfo.image_model_text_response ||
+    generationDebugInfo.image_model_response_summary ||
+    generationDebugInfo.configured_text_model
+  );
+
+  useEffect(() => {
+    setIsGenerationInfoOpen(false);
+  }, [selectedIndex]);
+
+  const renderTextModelValue = useCallback((info: GenerationDebugInfo) => {
+    if (info.text_model_used_in_this_run && info.text_model_used) {
+      return info.text_model_used;
+    }
+    return t('preview.notUsedInThisRun');
+  }, [t]);
+
+  const renderModelResponse = useCallback((info: GenerationDebugInfo) => {
+    return info.image_model_text_response || info.image_model_response_summary || t('preview.noGenerationInfo');
+  }, [t]);
 
   return (
     <div className="h-screen bg-gray-50 dark:bg-background-primary flex flex-col overflow-hidden">
@@ -1591,8 +1633,64 @@ export const SlidePreview: React.FC = () => {
           ) : (
             <>
               {/* 预览区 */}
-              <div className="flex-1 overflow-y-auto min-h-0 flex items-center justify-center p-4 md:p-8">
+              <div className="flex-1 overflow-y-auto min-h-0 flex items-start justify-center p-4 md:p-8">
                 <div className="max-w-5xl w-full">
+                  {hasGenerationInfo && (
+                    <div className="mb-3 flex justify-end">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={isGenerationInfoOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                        onClick={() => setIsGenerationInfoOpen(prev => !prev)}
+                        className="max-w-full text-xs md:text-sm border border-banana-200 bg-white/90 hover:bg-banana-50 dark:bg-background-secondary dark:border-border-primary"
+                      >
+                        {isGenerationInfoOpen ? t('preview.hideGenerationInfo') : t('preview.generationInfo')}
+                      </Button>
+                    </div>
+                  )}
+                  {isGenerationInfoOpen && generationDebugInfo && (
+                    <div className="mb-4 rounded-lg border border-banana-200 bg-white/95 shadow-sm dark:bg-background-secondary dark:border-border-primary">
+                      <div className="border-b border-banana-100 px-4 py-3 dark:border-border-primary">
+                        <h3 className="text-sm font-semibold text-gray-800 dark:text-foreground-primary">
+                          {t('preview.generationInfoTitle')}
+                        </h3>
+                      </div>
+                      <div className="grid gap-3 p-4 md:grid-cols-2">
+                        <div className="rounded-md bg-banana-50/70 px-3 py-2 dark:bg-background-primary">
+                          <div className="text-[11px] uppercase tracking-wide text-gray-500 dark:text-foreground-tertiary">
+                            {t('preview.textModel')}
+                          </div>
+                          <div className="mt-1 break-all text-sm text-gray-800 dark:text-foreground-primary">
+                            {renderTextModelValue(generationDebugInfo)}
+                          </div>
+                        </div>
+                        <div className="rounded-md bg-banana-50/70 px-3 py-2 dark:bg-background-primary">
+                          <div className="text-[11px] uppercase tracking-wide text-gray-500 dark:text-foreground-tertiary">
+                            {t('preview.imageModel')}
+                          </div>
+                          <div className="mt-1 break-all text-sm text-gray-800 dark:text-foreground-primary">
+                            {generationDebugInfo.image_model_used || '-'}
+                          </div>
+                        </div>
+                        <div className="rounded-md bg-gray-50 px-3 py-2 md:col-span-2 dark:bg-background-primary">
+                          <div className="text-[11px] uppercase tracking-wide text-gray-500 dark:text-foreground-tertiary">
+                            {t('preview.imagePrompt')}
+                          </div>
+                          <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words text-xs leading-5 text-gray-700 dark:text-foreground-secondary">
+                            {generationDebugInfo.image_prompt || '-'}
+                          </pre>
+                        </div>
+                        <div className="rounded-md bg-gray-50 px-3 py-2 md:col-span-2 dark:bg-background-primary">
+                          <div className="text-[11px] uppercase tracking-wide text-gray-500 dark:text-foreground-tertiary">
+                            {t('preview.modelResponse')}
+                          </div>
+                          <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words text-xs leading-5 text-gray-700 dark:text-foreground-secondary">
+                            {renderModelResponse(generationDebugInfo)}
+                          </pre>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="relative bg-white dark:bg-background-secondary rounded-lg shadow-xl overflow-hidden touch-manipulation" style={{ aspectRatio: aspectRatioStyle }}>
                     {selectedPage?.generated_image_path ? (
                       <img

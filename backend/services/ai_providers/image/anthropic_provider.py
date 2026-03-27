@@ -12,7 +12,7 @@ import requests
 from io import BytesIO
 from typing import Optional, List
 from PIL import Image
-from .base import ImageProvider
+from .base import ImageProvider, ImageGenerationDebugInfo, ImageGenerationResult
 from config import get_config
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,28 @@ class AnthropicImageProvider(ImageProvider):
         image.save(buffered, format="JPEG", quality=95)
         return base64.b64encode(buffered.getvalue()).decode('utf-8')
 
-    def generate_image(
+    def _build_result(self, image: Image.Image, text_fragments: List[str]) -> ImageGenerationResult:
+        response_text = "\n\n".join(t for t in text_fragments if t) or None
+        return ImageGenerationResult(
+            image=image,
+            debug=ImageGenerationDebugInfo(
+                model=self.model,
+                response_text=response_text,
+                response_summary=(
+                    "The model returned an image and accompanying text explanation."
+                    if response_text else
+                    "The model returned an image result without additional text explanation."
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _append_text_fragment(text_fragments: List[str], value) -> None:
+        text = str(value).strip() if value is not None else ''
+        if text:
+            text_fragments.append(text)
+
+    def generate_image_with_debug(
         self,
         prompt: str,
         ref_images: Optional[List[Image.Image]] = None,
@@ -64,7 +85,7 @@ class AnthropicImageProvider(ImageProvider):
         resolution: str = "2K",
         enable_thinking: bool = False,
         thinking_budget: int = 0
-    ) -> Optional[Image.Image]:
+    ) -> ImageGenerationResult:
         """
         Generate image using Anthropic-compatible API
 
@@ -138,7 +159,7 @@ class AnthropicImageProvider(ImageProvider):
         aspect_ratio: str,
         resolution: str,
         ref_images: Optional[List[Image.Image]]
-    ) -> Optional[Image.Image]:
+    ) -> ImageGenerationResult:
         """Try using OpenAI-compatible client approach for image generation"""
         try:
             from openai import OpenAI
@@ -186,41 +207,75 @@ class AnthropicImageProvider(ImageProvider):
 
         # Extract image from response using same logic as OpenAIImageProvider
         message = response.choices[0].message
+        text_fragments: list[str] = []
+        image: Optional[Image.Image] = None
 
         if hasattr(message, 'multi_mod_content') and message.multi_mod_content:
             parts = message.multi_mod_content
             for part in parts:
-                if "inline_data" in part:
+                if "text" in part:
+                    self._append_text_fragment(text_fragments, part["text"])
+                if image is None and "inline_data" in part:
                     image_data = base64.b64decode(part["inline_data"]["data"])
-                    return Image.open(BytesIO(image_data))
+                    image = Image.open(BytesIO(image_data))
 
         if hasattr(message, 'content') and message.content:
             if isinstance(message.content, list):
                 for part in message.content:
                     if isinstance(part, dict):
-                        if part.get('type') == 'image_url':
+                        if image is None and part.get('type') == 'image_url':
                             image_url = part.get('image_url', {}).get('url', '')
                             if image_url.startswith('data:image'):
                                 base64_data = image_url.split(',', 1)[1]
-                                return Image.open(BytesIO(base64.b64decode(base64_data)))
-                    elif hasattr(part, 'type') and part.type == 'image_url':
-                        image_url = getattr(part, 'image_url', {})
-                        url = image_url.get('url', '') if isinstance(image_url, dict) else getattr(image_url, 'url', '')
-                        if url.startswith('data:image'):
-                            return Image.open(BytesIO(base64.b64decode(url.split(',', 1)[1])))
+                                image = Image.open(BytesIO(base64.b64decode(base64_data)))
+                        elif part.get('type') == 'text':
+                            text = part.get('text', '')
+                            if text:
+                                self._append_text_fragment(text_fragments, text)
+                    elif hasattr(part, 'type'):
+                        if part.type == 'text':
+                            self._append_text_fragment(text_fragments, getattr(part, 'text', ''))
+                        elif image is None and part.type == 'image_url':
+                            image_url = getattr(part, 'image_url', {})
+                            url = image_url.get('url', '') if isinstance(image_url, dict) else getattr(image_url, 'url', '')
+                            if url.startswith('data:image'):
+                                image = Image.open(BytesIO(base64.b64decode(url.split(',', 1)[1])))
 
             elif isinstance(message.content, str):
                 content_str = message.content
+                if content_str.strip():
+                    self._append_text_fragment(text_fragments, content_str)
                 base64_pattern = r'data:image/[^;]+;base64,([A-Za-z0-9+/=]+)'
                 base64_matches = re.findall(base64_pattern, content_str)
-                if base64_matches:
-                    return Image.open(BytesIO(base64.b64decode(base64_matches[0])))
+                if image is None and base64_matches:
+                    image = Image.open(BytesIO(base64.b64decode(base64_matches[0])))
 
                 url_pattern = r'(https?://[^\s\)\]]+\.(?:png|jpg|jpeg|gif|webp|bmp)(?:\?[^\s\)\]]*)?)'
                 url_matches = re.findall(url_pattern, content_str, re.IGNORECASE)
-                if url_matches:
+                if image is None and url_matches:
                     resp = requests.get(url_matches[0], timeout=30, stream=True)
                     resp.raise_for_status()
-                    return Image.open(BytesIO(resp.content))
+                    image = Image.open(BytesIO(resp.content))
+
+        if image is not None:
+            return self._build_result(image, text_fragments)
 
         raise ValueError("No image found in response")
+
+    def generate_image(
+        self,
+        prompt: str,
+        ref_images: Optional[List[Image.Image]] = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "2K",
+        enable_thinking: bool = False,
+        thinking_budget: int = 0
+    ) -> Optional[Image.Image]:
+        return self.generate_image_with_debug(
+            prompt=prompt,
+            ref_images=ref_images,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            enable_thinking=enable_thinking,
+            thinking_budget=thinking_budget,
+        ).image

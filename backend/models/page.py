@@ -22,6 +22,7 @@ class Page(db.Model):
     description_content = db.Column(db.Text, nullable=True)  # JSON string
     generated_image_path = db.Column(db.String(500), nullable=True)  # Original PNG image path
     cached_image_path = db.Column(db.String(500), nullable=True)  # Compressed JPG thumbnail path
+    generation_debug_info = db.Column(db.Text, nullable=True)  # JSON string for latest image generation details
     status = db.Column(db.String(50), nullable=False, default='DRAFT')
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -63,6 +64,22 @@ class Page(db.Model):
             self.description_content = json.dumps(data, ensure_ascii=False)
         else:
             self.description_content = None
+
+    def get_generation_debug_info(self):
+        """Parse generation_debug_info from JSON string."""
+        if self.generation_debug_info:
+            try:
+                return json.loads(self.generation_debug_info)
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    def set_generation_debug_info(self, data):
+        """Set generation_debug_info as JSON string."""
+        if data:
+            self.generation_debug_info = json.dumps(data, ensure_ascii=False)
+        else:
+            self.generation_debug_info = None
     
     def to_dict(self, include_versions=False):
         """Convert to dictionary"""
@@ -80,6 +97,7 @@ class Page(db.Model):
             'outline_content': self.get_outline_content(),
             'description_content': self.get_description_content(),
             'generated_image_url': display_image_url,
+            'generation_debug_info': self.get_generation_debug_info(),
             'status': self.status,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
@@ -92,4 +110,3 @@ class Page(db.Model):
     
     def __repr__(self):
         return f'<Page {self.id}: {self.order_index} - {self.status}>'
-

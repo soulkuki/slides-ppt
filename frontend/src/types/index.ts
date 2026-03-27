@@ -37,6 +37,18 @@ export interface ImageVersion {
   created_at?: string;
 }
 
+export interface GenerationDebugInfo {
+  text_model_used?: string | null;
+  text_model_used_in_this_run?: boolean;
+  text_model_unused_reason?: string | null;
+  configured_text_model?: string | null;
+  image_model_used?: string | null;
+  image_prompt?: string | null;
+  image_model_text_response?: string | null;
+  image_model_response_summary?: string | null;
+  generated_at?: string | null;
+}
+
 // 页面
 export interface Page {
   page_id: string;  // 后端返回 page_id
@@ -47,6 +59,7 @@ export interface Page {
   description_content?: DescriptionContent;
   generated_image_url?: string; // 后端返回 generated_image_url
   generated_image_path?: string; // 前端使用的别名
+  generation_debug_info?: GenerationDebugInfo | null;
   status: PageStatus;
   created_at?: string;
   updated_at?: string;
@@ -167,4 +180,3 @@ export interface Settings {
   created_at?: string;
   updated_at?: string;
 }
-

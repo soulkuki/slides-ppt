@@ -17,7 +17,7 @@ from io import BytesIO
 from typing import Optional, List
 from openai import OpenAI
 from PIL import Image
-from .base import ImageProvider
+from .base import ImageProvider, ImageGenerationDebugInfo, ImageGenerationResult
 from config import get_config
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,28 @@ class OpenAIImageProvider(ImageProvider):
         
         return extra_body
 
-    def generate_image(
+    def _build_result(self, image: Image.Image, text_fragments: List[str]) -> ImageGenerationResult:
+        response_text = "\n\n".join(t for t in text_fragments if t) or None
+        return ImageGenerationResult(
+            image=image,
+            debug=ImageGenerationDebugInfo(
+                model=self.model,
+                response_text=response_text,
+                response_summary=(
+                    "The model returned an image and accompanying text explanation."
+                    if response_text else
+                    "The model returned an image result without additional text explanation."
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _append_text_fragment(text_fragments: List[str], value) -> None:
+        text = str(value).strip() if value is not None else ''
+        if text:
+            text_fragments.append(text)
+
+    def generate_image_with_debug(
         self,
         prompt: str,
         ref_images: Optional[List[Image.Image]] = None,
@@ -113,7 +134,7 @@ class OpenAIImageProvider(ImageProvider):
         resolution: str = "2K",
         enable_thinking: bool = False,
         thinking_budget: int = 0
-    ) -> Optional[Image.Image]:
+    ) -> ImageGenerationResult:
         """
         Generate image using OpenAI SDK
         
@@ -176,21 +197,24 @@ class OpenAIImageProvider(ImageProvider):
             
             # Extract image from response - handle different response formats
             message = response.choices[0].message
+            text_fragments: list[str] = []
             
             # Debug: log available attributes
             logger.debug(f"Response message attributes: {dir(message)}")
             
+            image: Optional[Image.Image] = None
+
             # Try multi_mod_content first (custom format from some proxies)
             if hasattr(message, 'multi_mod_content') and message.multi_mod_content:
                 parts = message.multi_mod_content
                 for part in parts:
                     if "text" in part:
+                        self._append_text_fragment(text_fragments, part["text"])
                         logger.debug(f"Response text: {part['text'][:100] if len(part['text']) > 100 else part['text']}")
-                    if "inline_data" in part:
+                    if image is None and "inline_data" in part:
                         image_data = base64.b64decode(part["inline_data"]["data"])
                         image = Image.open(BytesIO(image_data))
                         logger.debug(f"Successfully extracted image: {image.size}, {image.mode}")
-                        return image
             
             # Try standard OpenAI content format (list of content parts)
             if hasattr(message, 'content') and message.content:
@@ -199,7 +223,7 @@ class OpenAIImageProvider(ImageProvider):
                     for part in message.content:
                         if isinstance(part, dict):
                             # Handle image_url type
-                            if part.get('type') == 'image_url':
+                            if image is None and part.get('type') == 'image_url':
                                 image_url = part.get('image_url', {}).get('url', '')
                                 if image_url.startswith('data:image'):
                                     # Extract base64 data from data URL
@@ -207,15 +231,17 @@ class OpenAIImageProvider(ImageProvider):
                                     image_data = base64.b64decode(base64_data)
                                     image = Image.open(BytesIO(image_data))
                                     logger.debug(f"Successfully extracted image from content: {image.size}, {image.mode}")
-                                    return image
                             # Handle text type
                             elif part.get('type') == 'text':
                                 text = part.get('text', '')
                                 if text:
+                                    self._append_text_fragment(text_fragments, text)
                                     logger.debug(f"Response text: {text[:100] if len(text) > 100 else text}")
                         elif hasattr(part, 'type'):
                             # Handle as object with attributes
-                            if part.type == 'image_url':
+                            if part.type == 'text':
+                                self._append_text_fragment(text_fragments, getattr(part, 'text', ''))
+                            elif image is None and part.type == 'image_url':
                                 image_url = getattr(part, 'image_url', {})
                                 if isinstance(image_url, dict):
                                     url = image_url.get('url', '')
@@ -226,10 +252,11 @@ class OpenAIImageProvider(ImageProvider):
                                     image_data = base64.b64decode(base64_data)
                                     image = Image.open(BytesIO(image_data))
                                     logger.debug(f"Successfully extracted image from content object: {image.size}, {image.mode}")
-                                    return image
                 # If content is a string, try to extract image from it
                 elif isinstance(message.content, str):
                     content_str = message.content
+                    if content_str.strip():
+                        self._append_text_fragment(text_fragments, content_str)
                     logger.debug(f"Response content (string): {content_str[:200] if len(content_str) > 200 else content_str}")
                     
                     # Try to extract Markdown image URL: ![...](url)
@@ -241,10 +268,10 @@ class OpenAIImageProvider(ImageProvider):
                         try:
                             response = requests.get(image_url, timeout=30, stream=True)
                             response.raise_for_status()
-                            image = Image.open(BytesIO(response.content))
-                            image.load()  # Ensure image is fully loaded
-                            logger.debug(f"Successfully downloaded image from Markdown URL: {image.size}, {image.mode}")
-                            return image
+                            if image is None:
+                                image = Image.open(BytesIO(response.content))
+                                image.load()  # Ensure image is fully loaded
+                                logger.debug(f"Successfully downloaded image from Markdown URL: {image.size}, {image.mode}")
                         except Exception as download_error:
                             logger.warning(f"Failed to download image from Markdown URL: {download_error}")
                     
@@ -257,10 +284,10 @@ class OpenAIImageProvider(ImageProvider):
                         try:
                             response = requests.get(image_url, timeout=30, stream=True)
                             response.raise_for_status()
-                            image = Image.open(BytesIO(response.content))
-                            image.load()
-                            logger.debug(f"Successfully downloaded image from plain URL: {image.size}, {image.mode}")
-                            return image
+                            if image is None:
+                                image = Image.open(BytesIO(response.content))
+                                image.load()
+                                logger.debug(f"Successfully downloaded image from plain URL: {image.size}, {image.mode}")
                         except Exception as download_error:
                             logger.warning(f"Failed to download image from plain URL: {download_error}")
                     
@@ -271,12 +298,15 @@ class OpenAIImageProvider(ImageProvider):
                         base64_data = base64_matches[0]
                         logger.debug(f"Found base64 image data in string")
                         try:
-                            image_data = base64.b64decode(base64_data)
-                            image = Image.open(BytesIO(image_data))
-                            logger.debug(f"Successfully extracted base64 image from string: {image.size}, {image.mode}")
-                            return image
+                            if image is None:
+                                image_data = base64.b64decode(base64_data)
+                                image = Image.open(BytesIO(image_data))
+                                logger.debug(f"Successfully extracted base64 image from string: {image.size}, {image.mode}")
                         except Exception as decode_error:
                             logger.warning(f"Failed to decode base64 image from string: {decode_error}")
+
+            if image is not None:
+                return self._build_result(image, text_fragments)
             
             # Log raw response for debugging
             logger.warning(f"Unable to extract image. Raw message type: {type(message)}")
@@ -290,3 +320,21 @@ class OpenAIImageProvider(ImageProvider):
             error_detail = f"Error generating image with OpenAI (model={self.model}): {type(e).__name__}: {str(e)}"
             logger.error(error_detail, exc_info=True)
             raise Exception(error_detail) from e
+
+    def generate_image(
+        self,
+        prompt: str,
+        ref_images: Optional[List[Image.Image]] = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "2K",
+        enable_thinking: bool = False,
+        thinking_budget: int = 0
+    ) -> Optional[Image.Image]:
+        return self.generate_image_with_debug(
+            prompt=prompt,
+            ref_images=ref_images,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            enable_thinking=enable_thinking,
+            thinking_budget=thinking_budget,
+        ).image

@@ -20,7 +20,7 @@ import requests
 from io import BytesIO
 from typing import Optional, List, Tuple
 from PIL import Image
-from .base import ImageProvider
+from .base import ImageProvider, ImageGenerationDebugInfo, ImageGenerationResult
 from ..lazyllm_env import ensure_lazyllm_namespace_key
 
 logger = logging.getLogger(__name__)
@@ -152,19 +152,20 @@ class LazyLLMImageProvider(ImageProvider):
 
         ensure_lazyllm_namespace_key(source, namespace='BANANA')
         self._source = source
+        self.model = model
         self.client = lazyllm.namespace('BANANA').OnlineModule(
             source=source,
             model=model,
             type='image_editing',
         )
 
-    def generate_image(self, prompt: str = None,
-                       ref_images: Optional[List[Image.Image]] = None,
-                       aspect_ratio = "16:9",
-                       resolution = "1920*1080",
-                       enable_thinking: bool = False,
-                       thinking_budget: int = 0
-                       ) -> Optional[Image.Image]:
+    def generate_image_with_debug(self, prompt: str = None,
+                                  ref_images: Optional[List[Image.Image]] = None,
+                                  aspect_ratio = "16:9",
+                                  resolution = "1920*1080",
+                                  enable_thinking: bool = False,
+                                  thinking_budget: int = 0
+                                  ) -> ImageGenerationResult:
         # Calculate vendor-specific image dimensions
         w, h, size_str = _calculate_image_dimensions(resolution, aspect_ratio, self._source)
         logger.info(f"[LazyLLM] aspect_ratio={aspect_ratio}, resolution={resolution}, size={size_str}")
@@ -219,7 +220,13 @@ class LazyLLMImageProvider(ImageProvider):
                                 raise ValueError(f"Image too large (>{max_size // 1024 // 1024}MB)")
                         result = Image.open(BytesIO(content)).copy()
                         logger.info(f"[LazyLLM] Manual download succeeded, size: {result.size}")
-                        return result
+                        return ImageGenerationResult(
+                            image=result,
+                            debug=ImageGenerationDebugInfo(
+                                model=self.model,
+                                response_summary="The model returned an image file without additional text explanation.",
+                            ),
+                        )
                 raise
 
             image_path = decode_query_with_filepaths(response_path) # dict
@@ -232,19 +239,53 @@ class LazyLLMImageProvider(ImageProvider):
                     image_path = files[0]
                 else:
                     logger.warning('No valid image path in response')
-                    return None
+                    return ImageGenerationResult(
+                        image=None,
+                        debug=ImageGenerationDebugInfo(
+                            model=self.model,
+                            response_summary="The model response did not include a readable image file.",
+                        ),
+                    )
             try:
                 with Image.open(image_path) as image:
                     result = image.copy()
                 logger.info(f'Successfully loaded image from: {image_path}, actual size: {result.size[0]}x{result.size[1]} (requested: {size_str})')
-                return result
+                return ImageGenerationResult(
+                    image=result,
+                    debug=ImageGenerationDebugInfo(
+                        model=self.model,
+                        response_summary="The model returned an image file without additional text explanation.",
+                    ),
+                )
             except Exception as e:
                 logger.error(f'Failed to load image: {e}')
             logger.warning('No valid images could be loaded')
-            return None
+            return ImageGenerationResult(
+                image=None,
+                debug=ImageGenerationDebugInfo(
+                    model=self.model,
+                    response_summary="The model response did not include a readable image file.",
+                ),
+            )
         finally:
             for temp_path in temp_paths:
                 try:
                     os.remove(temp_path)
                 except OSError:
                     pass
+
+    def generate_image(self, prompt: str = None,
+                       ref_images: Optional[List[Image.Image]] = None,
+                       aspect_ratio = "16:9",
+                       resolution = "1920*1080",
+                       enable_thinking: bool = False,
+                       thinking_budget: int = 0
+                       ) -> Optional[Image.Image]:
+        return self.generate_image_with_debug(
+            prompt=prompt,
+            ref_images=ref_images,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            enable_thinking=enable_thinking,
+            thinking_budget=thinking_budget,
+        ).image

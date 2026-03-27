@@ -31,6 +31,7 @@ from .prompts import (
     get_description_to_outline_prompt_markdown,
 )
 from .ai_providers import get_text_provider, get_image_provider, get_caption_provider, TextProvider, ImageProvider
+from .ai_providers.image.base import ImageGenerationDebugInfo, ImageGenerationResult
 from config import get_config
 
 logger = logging.getLogger(__name__)
@@ -787,6 +788,17 @@ class AIService:
     def generate_image(self, prompt: str, ref_image_path: Optional[str] = None, 
                       aspect_ratio: str = "16:9", resolution: str = "2K",
                       additional_ref_images: Optional[List[Union[str, Image.Image]]] = None) -> Optional[Image.Image]:
+        return self.generate_image_with_debug(
+            prompt=prompt,
+            ref_image_path=ref_image_path,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            additional_ref_images=additional_ref_images,
+        ).image
+
+    def generate_image_with_debug(self, prompt: str, ref_image_path: Optional[str] = None,
+                      aspect_ratio: str = "16:9", resolution: str = "2K",
+                      additional_ref_images: Optional[List[Union[str, Image.Image]]] = None) -> ImageGenerationResult:
         """
         Generate image using configured image provider
         Based on gemini_genai.py gen_image()
@@ -799,7 +811,7 @@ class AIService:
             additional_ref_images: 额外的参考图片列表，可以是本地路径、URL 或 PIL Image 对象
         
         Returns:
-            PIL Image object or None if failed
+            Structured image generation result with debug metadata
         
         Raises:
             Exception with detailed error message if generation fails
@@ -866,7 +878,7 @@ class AIService:
             
             # 使用 image_provider 生成图片
             # 根据 enable_image_reasoning 配置控制图像生成的思考模式
-            return self.image_provider.generate_image(
+            result = self.image_provider.generate_image_with_debug(
                 prompt=prompt,
                 ref_images=ref_images if ref_images else None,
                 aspect_ratio=aspect_ratio,
@@ -874,6 +886,17 @@ class AIService:
                 enable_thinking=self.enable_image_reasoning,
                 thinking_budget=self._get_image_thinking_budget()
             )
+            debug = result.debug or ImageGenerationDebugInfo()
+            if not debug.model:
+                debug.model = self.image_model
+            if not debug.response_summary:
+                debug.response_summary = (
+                    "The model returned an image and accompanying text explanation."
+                    if debug.response_text else
+                    "The model returned an image result without additional text explanation."
+                )
+            result.debug = debug
+            return result
             
         except Exception as e:
             error_detail = f"Error generating image: {type(e).__name__}: {str(e)}"
@@ -1055,4 +1078,3 @@ class AIService:
     def extract_style_description(self, image_path: str) -> str:
         """从图片中提取风格描述"""
         return self._generate_text_from_image(get_style_extraction_prompt(), image_path)
-

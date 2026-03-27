@@ -10,6 +10,7 @@ from typing import Callable, List, Dict, Any, Optional
 from datetime import datetime
 from sqlalchemy import func
 from PIL import Image
+from flask import current_app
 from models import db, Task, Page, Material, PageImageVersion
 from utils import get_filtered_pages
 from utils.image_utils import check_image_resolution
@@ -42,6 +43,25 @@ from pathlib import Path
 from services.pdf_service import split_pdf_to_pages
 
 logger = logging.getLogger(__name__)
+
+
+def _build_generation_debug_info(image_prompt: str, image_result, generated_at: datetime | None = None) -> dict:
+    """Build persisted debug metadata for the latest page image generation."""
+    debug = getattr(image_result, 'debug', None)
+    return {
+        'text_model_used': None,
+        'text_model_used_in_this_run': False,
+        'text_model_unused_reason': 'This batch image generation run did not call the text model.',
+        'configured_text_model': current_app.config.get('TEXT_MODEL'),
+        'image_model_used': getattr(debug, 'model', None) or current_app.config.get('IMAGE_MODEL'),
+        'image_prompt': image_prompt,
+        'image_model_text_response': getattr(debug, 'response_text', None) if debug else None,
+        'image_model_response_summary': (
+            getattr(debug, 'response_summary', None)
+            if debug else None
+        ) or 'The model returned an image result without additional text explanation.',
+        'generated_at': (generated_at or datetime.utcnow()).isoformat(),
+    }
 
 
 class TaskManager:
@@ -445,10 +465,11 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                         
                         # Generate image
                         logger.info(f"🎨 Calling AI service to generate image for page {page_index}/{len(pages)}...")
-                        image = ai_service.generate_image(
+                        image_result = ai_service.generate_image_with_debug(
                             prompt, page_ref_image_path, aspect_ratio, resolution,
                             additional_ref_images=page_additional_ref_images if page_additional_ref_images else None
                         )
+                        image = image_result.image
                         logger.info(f"✅ Image generated successfully for page {page_index}")
                         
                         if not image:
@@ -464,6 +485,13 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                         image_path, next_version = save_image_with_version(
                             image, project_id, page_id, file_service, page_obj=page_obj
                         )
+                        page_obj.set_generation_debug_info(
+                            _build_generation_debug_info(
+                                image_prompt=prompt,
+                                image_result=image_result,
+                            )
+                        )
+                        db.session.commit()
                         
                         return (page_id, image_path, None, not is_match)
                         
@@ -631,10 +659,11 @@ def generate_single_page_image_task(task_id: str, project_id: str, page_id: str,
             
             # Generate image
             logger.info(f"🎨 Generating image for page {page_id}...")
-            image = ai_service.generate_image(
+            image_result = ai_service.generate_image_with_debug(
                 prompt, ref_image_path, aspect_ratio, resolution,
                 additional_ref_images=additional_ref_images if additional_ref_images else None
             )
+            image = image_result.image
             
             if not image:
                 raise ValueError("Failed to generate image")
@@ -642,6 +671,12 @@ def generate_single_page_image_task(task_id: str, project_id: str, page_id: str,
             # 保存图片并创建历史版本记录
             image_path, next_version = save_image_with_version(
                 image, project_id, page_id, file_service, page_obj=page
+            )
+            page.set_generation_debug_info(
+                _build_generation_debug_info(
+                    image_prompt=prompt,
+                    image_result=image_result,
+                )
             )
             
             # Mark task as completed

@@ -12,7 +12,7 @@ from google.genai import types
 from PIL import Image
 from io import BytesIO
 from tenacity import retry, stop_after_attempt, wait_exponential
-from .base import ImageProvider
+from .base import ImageProvider, ImageGenerationDebugInfo, ImageGenerationResult
 from config import get_config
 from ..genai_client import make_genai_client
 
@@ -40,12 +40,22 @@ class GenAIImageProvider(ImageProvider):
         )
         self.model = model
 
+    @staticmethod
+    def _collect_response_text(response) -> str | None:
+        texts = []
+        for part in getattr(response, 'parts', []) or []:
+            text = getattr(part, 'text', None)
+            if text:
+                texts.append(text.strip())
+        joined = "\n\n".join(t for t in texts if t)
+        return joined or None
+
     @retry(
         stop=stop_after_attempt(get_config().GENAI_MAX_RETRIES + 1),
         wait=wait_exponential(multiplier=1, min=2, max=10),
         reraise=True
     )
-    def generate_image(
+    def generate_image_with_debug(
         self,
         prompt: str,
         ref_images: Optional[List[Image.Image]] = None,
@@ -53,7 +63,7 @@ class GenAIImageProvider(ImageProvider):
         resolution: str = "2K",
         enable_thinking: bool = True,
         thinking_budget: int = 1024
-    ) -> Optional[Image.Image]:
+    ) -> ImageGenerationResult:
         """
         Generate image using Google GenAI SDK
         
@@ -107,6 +117,7 @@ class GenAIImageProvider(ImageProvider):
             )
             
             logger.debug("GenAI API call completed")
+            response_text = self._collect_response_text(response)
             
             # Extract the final image from the response.
             # Earlier images are usually low resolution drafts 
@@ -138,7 +149,18 @@ class GenAIImageProvider(ImageProvider):
             
             # Return the last image found (highest quality in thinking chain scenarios)
             if last_image:
-                return last_image
+                return ImageGenerationResult(
+                    image=last_image,
+                    debug=ImageGenerationDebugInfo(
+                        model=self.model,
+                        response_text=response_text,
+                        response_summary=(
+                            "The model returned an image and accompanying text explanation."
+                            if response_text else
+                            "The model returned an image result without additional text explanation."
+                        ),
+                    ),
+                )
             
             # No image found in response
             error_msg = "No image found in API response. "
@@ -153,3 +175,21 @@ class GenAIImageProvider(ImageProvider):
             error_detail = f"Error generating image with GenAI: {type(e).__name__}: {str(e)}"
             logger.error(error_detail, exc_info=True)
             raise Exception(error_detail) from e
+
+    def generate_image(
+        self,
+        prompt: str,
+        ref_images: Optional[List[Image.Image]] = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "2K",
+        enable_thinking: bool = True,
+        thinking_budget: int = 1024
+    ) -> Optional[Image.Image]:
+        return self.generate_image_with_debug(
+            prompt=prompt,
+            ref_images=ref_images,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            enable_thinking=enable_thinking,
+            thinking_budget=thinking_budget,
+        ).image
