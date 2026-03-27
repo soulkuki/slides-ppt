@@ -19,7 +19,6 @@ from pptx.util import Inches
 from PIL import Image
 import io
 import tempfile
-import img2pdf
 import fitz  # PyMuPDF
 logger = logging.getLogger(__name__)
 
@@ -318,6 +317,12 @@ class ExportService:
             raise ValueError("No valid images found for PDF export")
 
         try:
+            import img2pdf
+        except Exception as e:
+            logger.warning(f"img2pdf not available ({e}), falling back to Pillow (high memory usage).")
+            return ExportService.create_pdf_from_images_pillow(valid_paths, output_file, aspect_ratio)
+
+        try:
             logger.info(f"Using img2pdf for PDF export ({len(valid_paths)} pages, low memory mode)")
 
             page_w, page_h = _get_page_size_inches(aspect_ratio)
@@ -338,7 +343,7 @@ class ExportService:
                 return None
             else:
                 return pdf_bytes
-        except (img2pdf.ImageOpenError, ValueError, IOError) as e:
+        except Exception as e:
             logger.warning(f"img2pdf conversion failed: {e}. Falling back to Pillow (high memory usage).")
             return ExportService.create_pdf_from_images_pillow(valid_paths, output_file, aspect_ratio)
 
